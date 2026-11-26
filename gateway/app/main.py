@@ -171,6 +171,21 @@ def create_app(
             raise HTTPException(status_code=404, detail="轮次不存在")
         return payload
 
+    @app.get("/api/rounds/{round_id}/updates")
+    async def get_round_updates(round_id: str, since: int = 0):
+        """Incremental sync: only entries created/changed after ``since``.
+
+        Each changed entry carries its current full state, never a partial
+        diff, so a client reconnecting after a short outage simply re-sends
+        the last version it applied and catches up.
+        """
+        if since < 0:
+            raise HTTPException(status_code=422, detail="since 不能为负数")
+        payload = state.get_round_changes(round_id, since)
+        if payload is None:
+            raise HTTPException(status_code=404, detail="轮次不存在")
+        return payload
+
     @app.post("/api/rounds")
     async def open_new_round():
         """Open a new round, sealing the current open one first if necessary."""
@@ -276,10 +291,13 @@ def create_app(
             else:
                 state.register_task(round_obj.id, task)
 
-        round_payload = state.get_round(round_obj.id)
+        # Only the record created by *this* submission is serialized back:
+        # the browser already holds the round and syncs its other entries
+        # incrementally, so the whole round is never echoed here.
         return {
             "round_id": round_obj.id,
-            "request_id": record.id,
+            "round_version": state.get_round_version(round_obj.id),
+            "request": record.to_dict(),
             "seq": record.seq,
             "query": query,
             "legacy": {
@@ -291,7 +309,6 @@ def create_app(
                 "status": record.shadow.status,
                 "launched": record.shadow.status == PENDING,
             },
-            "round": round_payload,
         }
 
     return app

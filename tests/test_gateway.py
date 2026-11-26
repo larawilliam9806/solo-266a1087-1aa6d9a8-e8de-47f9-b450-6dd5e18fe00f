@@ -131,16 +131,17 @@ def test_mismatch_is_reported_per_rank(client, app):
     reversed_ids = list(reversed(DOCS))
     app.state.fake.candidate_override = lambda q: reversed_ids
     client.post("/api/search", json={"query": "缓存"})
-    state = wait_for(
+    rid = wait_for(
         client, lambda s: s["current_round"]["counts"]["mismatch"] == 1
-    )
-    record = state["current_round"]["requests"][0]
+    )["current_round_id"]
+    record = client.get(f"/api/rounds/{rid}").json()["requests"][0]
     assert record["status"] == "mismatch"
     positions = record["comparison"]["positions"]
     assert len(positions) == 10
     assert positions[0]["legacy_doc_id"] == "DOC-001"
     assert positions[0]["candidate_doc_id"] == "DOC-010"
     assert all(not p["match"] for p in positions)
+    state = client.get("/api/state").json()
     assert state["current_round"]["can_switch"] is False
 
 
@@ -226,12 +227,13 @@ def test_late_response_frees_slot_for_new_round(client, app):
 def test_candidate_failure_marks_failed(client, app):
     app.state.fake.candidate_override = lambda q: httpx.ConnectError("boom")
     client.post("/api/search", json={"query": "故障"})
-    state = wait_for(
+    rid = wait_for(
         client, lambda s: s["current_round"]["counts"]["failed"] == 1
-    )
-    record = state["current_round"]["requests"][0]
+    )["current_round_id"]
+    record = client.get(f"/api/rounds/{rid}").json()["requests"][0]
     assert record["shadow"]["status"] == "failed"
     assert "无法连接" in record["shadow"]["error"]
+    state = client.get("/api/state").json()
     assert state["current_round"]["can_switch"] is False
 
 
@@ -242,7 +244,12 @@ def test_legacy_failure_is_recorded_and_no_shadow_launched(client, app):
     body = res.json()
     assert body["legacy"]["error"]
     assert body["shadow"]["launched"] is False
-    assert body["round"]["requests"][0]["status"] == "failed"
+    # The submission response serializes only this one record, never the round.
+    assert body["request"]["status"] == "failed"
+    assert "round" not in body
+    rid = body["round_id"]
+    record = client.get(f"/api/rounds/{rid}").json()["requests"][0]
+    assert record["status"] == "failed"
     assert app.state.fake.calls == [
         ("legacy.test", "坏查询", None)
     ]
@@ -286,3 +293,159 @@ def test_index_page_served(client):
     res = client.get("/")
     assert res.status_code == 200
     assert "影子对照网关" in res.text
+
+
+# ------------------------------------------------------- incremental refresh
+def test_state_endpoint_is_summary_only(client):
+    client.post("/api/search", json={"query": "部署"})
+    state = client.get("/api/state").json()
+    current = state["current_round"]
+    assert "requests" not in current  # full details never ride the state poll
+    assert current["request_count"] == 1
+    assert "blockers" in current
+    assert "version" in current
+
+
+def test_search_response_serializes_only_this_submission(client):
+    first = client.post("/api/search", json={"query": "第一次"}).json()
+    second = client.post("/api/search", json={"query": "第二次"}).json()
+    assert "round" not in second
+    assert second["request"]["query"] == "第二次"
+    assert set(second["request"].keys()) >= {"id", "seq", "revision", "status", "legacy", "shadow"}
+    assert second["round_version"] >= first["round_version"]
+    rid = second["round_id"]
+    full = client.get(f"/api/rounds/{rid}").json()
+    assert [r["query"] for r in full["requests"]] == ["第一次", "第二次"]
+
+
+def test_updates_returns_full_round_on_first_view(client, app):
+    client.post("/api/search", json={"query": "a"})
+    client.post("/api/search", json={"query": "b"})
+    rid = client.get("/api/state").json()["current_round_id"]
+    first = client.get(f"/api/rounds/{rid}/updates?since=0").json()
+    full = client.get(f"/api/rounds/{rid}").json()
+    assert len(first["changed"]) == 2
+    assert first["version"] == full["version"]
+    # First-view payload carries complete records, not partial diffs.
+    assert set(first["changed"][0].keys()) == set(full["requests"][0].keys())
+    assert first["round"]["request_count"] == 2
+
+
+def test_updates_returns_only_changed_entries_afterwards(client, app):
+    app.state.fake.candidate_delay = 0.4
+    first_res = client.post("/api/search", json={"query": "慢查询"}).json()
+    rid = first_res["round_id"]
+    baseline = client.get(f"/api/rounds/{rid}/updates?since=0").json()
+    seen_version = baseline["version"]
+    assert len(baseline["changed"]) == 1
+    assert baseline["changed"][0]["shadow"]["status"] == "pending"
+
+    # Polling again before anything changes returns an empty delta.
+    idle = client.get(f"/api/rounds/{rid}/updates?since={seen_version}").json()
+    assert idle["changed"] == []
+    assert idle["version"] == seen_version
+
+    wait_for(client, lambda s: s["current_round"]["counts"]["matched"] == 1)
+    delta = client.get(f"/api/rounds/{rid}/updates?since={seen_version}").json()
+    assert len(delta["changed"]) == 1
+    record = delta["changed"][0]
+    assert record["id"] == first_res["request"]["id"]
+    assert record["shadow"]["status"] == "matched"
+    assert record["revision"] == delta["version"] > seen_version
+    # The changed entry carries its current full state.
+    assert record["comparison"]["positions"]
+
+    # Catching up from zero still replays every revision once.
+    replay = client.get(f"/api/rounds/{rid}/updates?since=0").json()
+    assert [r["id"] for r in replay["changed"]] == [record["id"]]
+    assert replay["changed"][0]["shadow"]["status"] == "matched"
+
+
+def test_updates_unknown_round_returns_404(client):
+    res = client.get("/api/rounds/r999-gone/updates?since=0")
+    assert res.status_code == 404
+    assert client.get("/api/rounds/r999-gone/updates", params={"since": -1}).status_code == 422
+
+
+def test_seal_updates_counts_hint_and_inflight_entries_together(client, app):
+    app.state.fake.candidate_delay = 0.5
+    rid = client.get("/api/state").json()["current_round_id"]
+    client.post("/api/search", json={"query": "在途一"})
+    client.post("/api/search", json={"query": "在途二"})
+
+    sealed = client.post(f"/api/rounds/{rid}/seal").json()["round"]
+    # All three pieces move in the same sealed snapshot.
+    assert sealed["counts"]["incomplete"] == 2
+    assert sealed["can_switch"] is False
+    assert all(r["status"] == "incomplete" for r in sealed["requests"])
+    assert sealed["state"] == "sealed"
+
+    # The incremental endpoint reports the same one-shot transition.
+    delta = client.get(f"/api/rounds/{rid}/updates?since=0").json()
+    assert delta["round"]["state"] == "sealed"
+    assert delta["round"]["counts"]["incomplete"] == 2
+    assert delta["round"]["can_switch"] is False
+    assert {r["id"]: r["status"] for r in delta["changed"]} == {
+        r["id"]: "incomplete" for r in sealed["requests"]
+    }
+    # Both entries share the seal revision, so no half-applied state exists.
+    assert len({r["revision"] for r in delta["changed"]}) == 1
+
+    time.sleep(0.8)  # late answers arrive after the seal
+    after = client.get(f"/api/rounds/{rid}/updates?since={delta['version']}").json()
+    assert after["changed"] == []
+    assert after["round"]["counts"]["incomplete"] == 2
+
+
+def test_revisions_are_monotonic_and_out_of_order_payloads_cannot_regress(client, app):
+    from app.state import MATCHED, MISMATCH
+
+    gateway = app.state.gateway
+    rid = client.get("/api/state").json()["current_round_id"]
+    res = client.post("/api/search", json={"query": "查询"}).json()
+    request_id = res["request"]["id"]
+    initial_version = res["round_version"]
+    assert res["request"]["revision"] == initial_version
+
+    # A later completion advances the clock and stamps the record.
+    wait_for(client, lambda s: s["current_round"]["counts"]["matched"] == 1)
+    completed = client.get(f"/api/rounds/{rid}").json()
+    done_revision = completed["requests"][0]["revision"]
+    assert done_revision > initial_version
+    assert completed["version"] == done_revision
+
+    # Simulate an out-of-order (older) shadow packet arriving afterwards:
+    # complete_shadow must refuse it because the record left PENDING already.
+    rejected = gateway.complete_shadow(rid, request_id, MISMATCH, candidate_doc_ids=["X"])
+    assert rejected is False
+    record = client.get(f"/api/rounds/{rid}").json()["requests"][0]
+    assert record["shadow"]["status"] == MATCHED  # no regression
+    assert record["revision"] == done_revision
+
+    # A stale client cursor only receives entries strictly newer than it.
+    stale = client.get(f"/api/rounds/{rid}/updates?since={done_revision}").json()
+    assert stale["changed"] == []
+    older = client.get(
+        f"/api/rounds/{rid}/updates?since={initial_version - 1}"
+    ).json()
+    assert older["changed"][0]["revision"] == done_revision
+    assert all(r["shadow"]["status"] != "pending" for r in older["changed"])
+
+
+def test_restart_like_round_missing_falls_back_to_current_round(client):
+    rid = client.post("/api/search", json={"query": "旧轮"}).json()["round_id"]
+    client.post("/api/rounds")  # seal old, open new
+    new_rid = client.get("/api/state").json()["current_round_id"]
+    client.post("/api/search", json={"query": "新轮"})
+
+    # Old round still resolves while the process lives ...
+    assert client.get(f"/api/rounds/{rid}").status_code == 200
+    # ... but once it is gone (e.g. gateway restart wiped in-memory state),
+    # every detail endpoint 404s and the client must re-anchor on the current
+    # round, whose full details remain available.
+    gateway = client.app.state.gateway
+    gateway.rounds.pop(rid)
+    assert client.get(f"/api/rounds/{rid}").status_code == 404
+    assert client.get(f"/api/rounds/{rid}/updates?since=0").status_code == 404
+    current_full = client.get(f"/api/rounds/{new_rid}").json()
+    assert [r["query"] for r in current_full["requests"]] == ["新轮"]

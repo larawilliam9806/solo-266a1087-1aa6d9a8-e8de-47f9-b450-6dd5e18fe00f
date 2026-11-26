@@ -60,6 +60,7 @@ class SearchRecord:
     submitted_at: str
     limit: int
     delay_ms: int
+    revision: int = 1
     legacy_doc_ids: Optional[List[str]] = None
     legacy_results: Optional[List[dict]] = None
     legacy_error: Optional[str] = None
@@ -87,6 +88,7 @@ class SearchRecord:
             "seq": self.seq,
             "query": self.query,
             "submitted_at": self.submitted_at,
+            "revision": self.revision,
             "status": self.status,
             "status_label": STATUS_LABELS.get(self.status, self.status),
             "delay_ms": self.delay_ms,
@@ -113,6 +115,7 @@ class Round:
     id: str
     seq: int
     opened_at: str
+    version: int = 0
     sealed_at: Optional[str] = None
     requests: List[SearchRecord] = field(default_factory=list)
     ready_to_switch: Optional[bool] = None
@@ -147,13 +150,27 @@ class GatewayState:
         self._inflight: Dict[str, str] = {}  # request_id -> round_id, global
         self._round_seq = 0
         self._request_seq = 0
+        # Monotonic logical clock.  Every mutation that a client can observe
+        # advances it; the value is reused as the round ``version`` and as the
+        # per-record ``revision`` so clients may sync incrementally and never
+        # apply an out-of-order (older) update.
+        self._version = 0
         self.open_round()  # round 1 is ready for submissions immediately
+
+    def _bump_locked(self) -> int:
+        self._version += 1
+        return self._version
 
     # ---------------------------------------------------------------- rounds
     def _new_round_locked(self) -> Round:
         self._round_seq += 1
         round_id = f"r{self._round_seq}-{uuid.uuid4().hex[:8]}"
-        round_obj = Round(id=round_id, seq=self._round_seq, opened_at=utcnow())
+        round_obj = Round(
+            id=round_id,
+            seq=self._round_seq,
+            opened_at=utcnow(),
+            version=self._bump_locked(),
+        )
         self.rounds[round_id] = round_obj
         self.round_order.append(round_id)
         self.current_round_id = round_id
@@ -208,12 +225,18 @@ class GatewayState:
         if round_obj.sealed:
             return
         sealed_at = utcnow()
+        version = self._bump_locked()
         round_obj.sealed_at = sealed_at
+        round_obj.version = version
+        # In-flight entries become "incomplete" in the same logical change as
+        # the seal, so status counts, the switch hint and the entries all move
+        # together in one incremental payload.
         for record in round_obj.requests:
             if record.shadow.status == PENDING:
                 record.shadow.status = INCOMPLETE
                 record.shadow.completed_at = sealed_at
                 record.shadow.error = "封存时影子请求仍在途，迟到响应已丢弃"
+                record.revision = version
         round_obj.ready_to_switch = round_obj.can_switch()
 
     def current_round(self) -> Optional[Round]:
@@ -226,6 +249,36 @@ class GatewayState:
             if round_obj is None:
                 return None
             return self._round_dict_locked(round_obj)
+
+    def get_round_version(self, round_id: str) -> Optional[int]:
+        with self.lock:
+            round_obj = self.rounds.get(round_id)
+            return round_obj.version if round_obj is not None else None
+
+    def get_round_changes(self, round_id: str, since: int) -> Optional[dict]:
+        """Incremental view of a round.
+
+        Returns the round summary plus every record whose ``revision`` is
+        newer than ``since`` (each serialized with its *current* full state),
+        and the round's current ``version``.  A client that first fetches the
+        full round and then polls here only ever receives entries that are new
+        or changed.  Returns ``None`` when the round is unknown.
+        """
+        with self.lock:
+            round_obj = self.rounds.get(round_id)
+            if round_obj is None:
+                return None
+            changed = [
+                record.to_dict()
+                for record in round_obj.requests
+                if record.revision > since
+            ]
+            return {
+                "round": self._round_summary_locked(round_obj),
+                "since": since,
+                "version": round_obj.version,
+                "changed": changed,
+            }
 
     def list_rounds(self) -> dict:
         with self.lock:
@@ -241,14 +294,19 @@ class GatewayState:
 
     def state(self) -> dict:
         with self.lock:
-            round_obj = self.rounds.get(self.current_round_id or "")
             return {
                 "current_round_id": self.current_round_id,
                 "max_inflight": self.max_inflight,
                 "inflight": len(self._inflight),
                 "shadow_delay_ms": self.shadow_delay_ms,
+                # Summary only: full per-request details are fetched per round
+                # (first fully, then incrementally via /updates).
                 "current_round": (
-                    self._round_dict_locked(round_obj) if round_obj else None
+                    self._round_summary_locked(
+                        self.rounds[self.current_round_id]
+                    )
+                    if self.current_round_id
+                    else None
                 ),
                 "rounds": [
                     self._round_summary_locked(self.rounds[rid])
@@ -290,6 +348,8 @@ class GatewayState:
             if round_obj is None or round_obj.sealed:
                 return None
             self._request_seq += 1
+            version = self._bump_locked()
+            round_obj.version = version
             record = SearchRecord(
                 id=f"{round_id}-q{self._request_seq}",
                 seq=len(round_obj.requests) + 1,
@@ -297,6 +357,7 @@ class GatewayState:
                 submitted_at=utcnow(),
                 limit=limit,
                 delay_ms=self.shadow_delay_ms,
+                revision=version,
                 legacy_doc_ids=legacy_doc_ids,
                 legacy_results=legacy_results,
                 legacy_error=legacy_error,
@@ -363,6 +424,9 @@ class GatewayState:
             )
             if record is None or record.shadow.status != PENDING:
                 return False
+            version = self._bump_locked()
+            round_obj.version = version
+            record.revision = version
             record.shadow.status = status
             record.shadow.candidate_doc_ids = candidate_doc_ids
             record.shadow.candidate_results = candidate_results
@@ -372,6 +436,18 @@ class GatewayState:
             return True
 
     # ---------------------------------------------------------- serializing
+    def _blockers_locked(self, round_obj: Round) -> List[str]:
+        blockers: List[str] = []
+        if not round_obj.requests:
+            blockers.append("本轮尚无搜索请求，至少需要 1 条")
+        for record in round_obj.requests:
+            if record.status != MATCHED:
+                blockers.append(
+                    f"第 {record.seq} 条「{record.query}」"
+                    f"{STATUS_LABELS.get(record.status, record.status)}"
+                )
+        return blockers
+
     def _round_summary_locked(self, round_obj: Round) -> dict:
         counts: Dict[str, int] = {status: 0 for status in STATUS_LABELS}
         for record in round_obj.requests:
@@ -379,6 +455,7 @@ class GatewayState:
         return {
             "id": round_obj.id,
             "seq": round_obj.seq,
+            "version": round_obj.version,
             "opened_at": round_obj.opened_at,
             "sealed_at": round_obj.sealed_at,
             "state": "sealed" if round_obj.sealed else "open",
@@ -386,6 +463,7 @@ class GatewayState:
             "request_count": len(round_obj.requests),
             "pending_count": round_obj.pending_count(),
             "counts": counts,
+            "blockers": self._blockers_locked(round_obj),
             "can_switch": (
                 round_obj.ready_to_switch
                 if round_obj.sealed
@@ -396,21 +474,9 @@ class GatewayState:
     def _round_dict_locked(self, round_obj: Round) -> dict:
         payload = self._round_summary_locked(round_obj)
         records = sorted(round_obj.requests, key=lambda item: item.seq)
-
-        blockers: List[str] = []
-        if not records:
-            blockers.append("本轮尚无搜索请求，至少需要 1 条")
-        for record in records:
-            if record.status != MATCHED:
-                blockers.append(
-                    f"第 {record.seq} 条「{record.query}」"
-                    f"{STATUS_LABELS.get(record.status, record.status)}"
-                )
-
         payload.update(
             {
                 "request_count": len(records),
-                "blockers": blockers,
                 "requests": [record.to_dict() for record in records],
             }
         )

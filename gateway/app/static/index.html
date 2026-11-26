@@ -201,12 +201,22 @@ const STATUS_LABEL = {
   pending: "进行中", matched: "一致", mismatch: "不一致",
   failed: "失败", skipped: "跳过", incomplete: "未完成",
 };
+const POLL_MS = 1000;
 const $ = (id) => document.getElementById(id);
-let viewingRoundId = null;   // null => follow current round
+
+// viewingRoundId === null means "follow the current round".
+let viewingRoundId = null;
 let lastState = null;
-let pollTimer = null;
-let lastRoundId = null;
 let lastHealth = "";
+// Per-round client-side cache:
+//   roundsCache.get(id) => { summary, version, requests: Map<id, record> }
+// The full round is fetched once when a round is first viewed; afterwards
+// only changed entries (with their current full state) are requested.
+const roundsCache = new Map();
+// Bumped on every round switch; late responses tagged with an older value are
+// discarded so a stale round can never jump back onto the page.
+let viewGeneration = 0;
+let inFlightToken = 0;
 
 function toast(msg, isErr = false) {
   const el = $("toast");
@@ -226,7 +236,9 @@ async function api(path, options = {}) {
   try { body = await res.json(); } catch (_) { /* no body */ }
   if (!res.ok) {
     const msg = (body && (body.detail || body.message)) || `HTTP ${res.status}`;
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    err.status = res.status;
+    throw err;
   }
   return body;
 }
@@ -241,10 +253,65 @@ function badge(status) {
   return `<span class="badge ${esc(status)}">${esc(STATUS_LABEL[status] || status)}</span>`;
 }
 
+// ------------------------------------------------------------- round cache
+function cacheFullRound(round) {
+  const requests = new Map();
+  for (const record of round.requests || []) requests.set(record.id, record);
+  roundsCache.set(round.id, {
+    summary: round,
+    version: round.version || 0,
+    requests,
+    loaded: true, // full details have been pulled at least once
+  });
+}
+
+function applyRoundSummary(summary) {
+  const cached = roundsCache.get(summary.id);
+  if (cached) cached.summary = summary;
+  // Placeholder: summary only, no records until the round is first viewed.
+  else roundsCache.set(summary.id, {
+    summary, version: 0, requests: new Map(), loaded: false,
+  });
+}
+
+// Merge an updates payload. Returns true when it was actually applied.
+//
+// Monotonic version/revision guards make this safe against out-of-order
+// responses: an older payload (round version, or any entry revision, behind
+// what the page already applied) can never move a record or the switch hint
+// backwards.
+function applyUpdates(payload) {
+  const { round: summary, version, changed } = payload;
+  const cached = roundsCache.get(summary.id);
+  if (!cached) return false;
+  if (version < cached.version) return false; // stale round payload
+  for (const record of changed) {
+    const existing = cached.requests.get(record.id);
+    if (existing && (record.revision || 0) < (existing.revision || 0)) continue;
+    cached.requests.set(record.id, record);
+  }
+  cached.version = version;
+  cached.summary = summary;
+  return true;
+}
+
+function viewedRoundId() {
+  if (viewingRoundId) return viewingRoundId;
+  return lastState ? lastState.current_round_id : null;
+}
+
+function getCachedRound(id) {
+  if (!id) return null;
+  const cached = roundsCache.get(id);
+  if (!cached) return null;
+  const requests = [...cached.requests.values()].sort((a, b) => a.seq - b.seq);
+  return { ...cached.summary, requests };
+}
+
 function renderRoundList(state) {
   const list = $("rounds");
   if (!state.rounds.length) { list.innerHTML = `<div class="empty">暂无轮次。</div>`; return; }
-  const activeId = viewingRoundId || state.current_round_id;
+  const activeId = viewedRoundId();
   list.innerHTML = state.rounds.map((r) => {
     const counts = Object.entries(r.counts || {})
       .filter(([, v]) => v > 0)
@@ -266,6 +333,7 @@ function renderRoundList(state) {
   list.querySelectorAll(".rounditem").forEach((el) => {
     el.addEventListener("click", () => {
       viewingRoundId = el.dataset.round === state.current_round_id ? null : el.dataset.round;
+      viewGeneration += 1; // invalidate any in-flight fetch for the old round
       refresh();
     });
   });
@@ -351,7 +419,7 @@ function renderBanner(round) {
       </div>`;
     return;
   }
-  const reasons = round.blockers.length
+  const reasons = (round.blockers || []).length
     ? `<ul>${round.blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`
     : "";
   el.innerHTML = `
@@ -391,24 +459,79 @@ function updateHeader(state, round) {
   $("btn-search").disabled = false;
 }
 
-async function refresh() {
+function renderViewedRound() {
+  const round = getCachedRound(viewedRoundId());
+  updateHeader(lastState, round);
+  renderBanner(round);
+  renderCounts(round);
+  renderRequests(round);
+}
+
+// Fetch the viewed round incrementally. A full pull happens only on the first
+// view (or after the gateway restarted and the round vanished); every later
+// poll sends the last applied version and receives just new/changed entries.
+async function syncViewedRound(generation, targetId, token) {
+  const cached = roundsCache.get(targetId);
   try {
-    const state = await api("/api/state");
-    lastState = state;
-    if (viewingRoundId === state.current_round_id) viewingRoundId = null;
-    const round = viewingRoundId
-      ? (await api(`/api/rounds/${encodeURIComponent(viewingRoundId)}`))
-      : state.current_round;
-    updateHeader(state, round);
-    renderRoundList(state);
-    renderBanner(round);
-    renderCounts(round);
-    renderRequests(round);
+    if (!cached || !cached.loaded) {
+      const full = await api(`/api/rounds/${encodeURIComponent(targetId)}`);
+      if (generation !== viewGeneration || token !== inFlightToken) return;
+      cacheFullRound(full);
+    } else {
+      const since = cached.version;
+      const updates = await api(
+        `/api/rounds/${encodeURIComponent(targetId)}/updates?since=${since}`
+      );
+      if (generation !== viewGeneration || token !== inFlightToken) return;
+      applyUpdates(updates);
+    }
+  } catch (err) {
+    if (generation !== viewGeneration || token !== inFlightToken) return;
+    if (err.status === 404) {
+      // The gateway restarted (in-memory rounds are gone): drop the stale
+      // cache and re-anchor on whatever the current round is now.
+      roundsCache.delete(targetId);
+      if (viewingRoundId === targetId) viewingRoundId = null;
+      const currentId = lastState && lastState.current_round_id;
+      if (currentId && currentId !== targetId) {
+        viewGeneration += 1;
+        return syncViewedRound(viewGeneration, currentId, token);
+      }
+    }
+    toast(`轮次刷新失败：${err.message}`, true);
+  }
+}
+
+async function refresh() {
+  const token = ++inFlightToken;
+  const generation = viewGeneration;
+  let state;
+  try {
+    state = await api("/api/state");
   } catch (err) {
     toast(`刷新失败：${err.message}`, true);
+    return;
   }
-  clearTimeout(pollTimer);
-  pollTimer = setTimeout(refresh, 1000);
+  if (token !== inFlightToken) return;
+  lastState = state;
+  // Keep the summaries of every round fresh from the lightweight state poll.
+  for (const summary of state.rounds) applyRoundSummary(summary);
+  if (viewingRoundId === state.current_round_id) viewingRoundId = null;
+
+  renderRoundList(state);
+
+  const targetId = viewedRoundId();
+  if (targetId) {
+    const targetSummary = state.rounds.find((r) => r.id === targetId);
+    const isSealedHistory = targetSummary && targetSummary.state === "sealed";
+    // Sealed rounds never change again; skip polling them once fully loaded,
+    // but the first view still needs the complete detail pull.
+    if (!(isSealedHistory && roundsCache.get(targetId)?.loaded)) {
+      await syncViewedRound(generation, targetId, token);
+      if (token !== inFlightToken) return;
+    }
+  }
+  renderViewedRound();
 }
 
 async function checkHealth() {
@@ -437,6 +560,8 @@ async function submitSearch(event) {
   $("last-legacy").innerHTML = `<div>正在请求旧版…</div>`;
   const started = performance.now();
   try {
+    // The response carries only this submission's record; the rest of the
+    // round stays in the local cache and is synced incrementally.
     const res = await api("/api/search", {
       method: "POST",
       body: JSON.stringify({ query }),
@@ -445,7 +570,7 @@ async function submitSearch(event) {
     const ids = res.legacy.doc_ids || [];
     $("last-legacy").innerHTML = `
       <div>
-        旧版响应 ${elapsed}ms 返回（轮次 ${esc(res.round_id)}，第 ${res.round.seq ?? "?"} 条）：
+        旧版响应 ${elapsed}ms 返回（轮次 ${esc(res.round_id)}，第 ${res.seq} 条）：
         ${ids.length
           ? ids.map((d) => `<code>${esc(d)}</code>`).join(" → ")
           : "<span>（空结果）</span>"}
@@ -455,6 +580,20 @@ async function submitSearch(event) {
       </div>`;
     input.value = "";
     viewingRoundId = null;
+    viewGeneration += 1;
+    // Upsert this one record immediately, then let the poll catch anything
+    // else (counts, switch hint) up.
+    if (!roundsCache.has(res.round_id)) {
+      roundsCache.set(res.round_id, {
+        summary: { id: res.round_id, version: res.round_version || 0 },
+        version: res.round_version || 0,
+        requests: new Map(),
+        loaded: true,
+      });
+    }
+    const cached = roundsCache.get(res.round_id);
+    cached.requests.set(res.request.id, res.request);
+    cached.version = Math.max(cached.version, res.round_version || 0);
     refresh();
   } catch (err) {
     $("last-legacy").innerHTML = `<div style="color:#ffb0b0">提交失败：${esc(err.message)}</div>`;
@@ -469,6 +608,8 @@ async function openRound() {
   try {
     const res = await api("/api/rounds", { method: "POST" });
     viewingRoundId = null;
+    viewGeneration += 1;
+    cacheFullRound(res.round);
     $("last-legacy").textContent = "尚未提交搜索词。";
     toast(`已开启新一轮：${res.round.id}`);
     refresh();
@@ -480,8 +621,15 @@ async function sealRound() {
   if (!state || !state.current_round_id) return;
   const wasEmpty = (state.current_round?.request_count ?? 0) === 0;
   try {
-    const res = await api(`/api/rounds/${encodeURIComponent(state.current_round_id)}/seal`, { method: "POST" });
+    // Sealing flips in-flight entries to "incomplete" in one change; the
+    // returned full round updates counts, switch hint and entries together.
+    const res = await api(
+      `/api/rounds/${encodeURIComponent(state.current_round_id)}/seal`,
+      { method: "POST" }
+    );
+    cacheFullRound(res.round);
     viewingRoundId = res.round.id;
+    viewGeneration += 1;
     toast(
       wasEmpty
         ? `已封存空轮次 ${res.round.id}，并开启 ${res.new_round?.id || "新一轮"}。`
@@ -516,6 +664,7 @@ $("delay-input").addEventListener("keydown", (e) => { if (e.key === "Enter") app
 checkHealth();
 setInterval(checkHealth, 15000);
 refresh();
+setInterval(refresh, POLL_MS);
 </script>
 </body>
 </html>

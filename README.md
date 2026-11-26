@@ -45,38 +45,96 @@ compose 里的 `SEARCH_DELAY_MS` 只是新版服务的基准延迟，网关的�
 - **切换判定**：只看本轮的请求记录；`null`/空轮次永远不可切换。
 - **请求与阈值**：比对固定取前 `COMPARISON_LIMIT`（默认 10）条；超过长度的列表也会逐位标出差异。
 
+## 增量刷新
+
+页面不再每秒重拉整轮明细，轮次详情按版本号增量同步：
+
+- 网关为每次可观察变更维护一个**单调递增版本号**；轮次有 `version`，每条记录有
+  `revision`，两者取自同一个逻辑时钟，封存等一次变更涉及的多条记录共享同一修订号。
+- **首次查看一轮**：`GET /api/rounds/{id}` 拉取该轮完整明细并在页面建缓存。
+- **之后的轮询**：`GET /api/rounds/{id}/updates?since=<最后应用的版本>` 只返回
+  `revision` 新于游标的条目；每条都带**当前完整结果**（不是部分字段），外加轮次摘要
+  （状态计数、`can_switch` 切换提示、`blockers`）。无变化时 `changed` 为空数组。
+- **短暂断线重连**：页面按最后应用的版本重新请求 `updates` 即可补齐，不会漏条目也不会重复。
+- **乱序回包不倒退**：页面只接受版本更高的轮次载荷；单个条目的 `revision` 旧于本地
+  缓存时跳过该条。记录状态与切换提示因此不可能被迟到的旧包改回去。
+- **切换轮次隔离**：每次切换轮次都会使上一轮的在途请求失效（视图代号 + 请求代号双重
+  守卫），上一轮的迟到回包不能把页面切回去，也不会污染当前轮缓存。
+- **封存原子性**：封存把在途条目标为**未完成**与封存动作记为同一次版本变更，状态计数、
+  切换提示、条目内容在同一个增量载荷里一起更新，不存在半更新状态。
+- **网关重启**：状态只在内存中，重启后旧轮次不存在，详情与增量接口都返回 `404`；
+  页面收到 `404` 后丢弃该轮缓存，改取当前轮的完整结果重新锚定。
+- **提交只回传本条**：`POST /api/search` 的响应只序列化本次提交的那一条记录
+  （`request` 字段）和 `round_version`，不再回传整轮；页面把这一条并入本地缓存。
+- 已封存轮次不会再变化，页面首次完整加载后不再轮询它。
+
 ## 接口
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 网页 |
-| GET | `/api/state` | 当前轮 + 全部轮次摘要 + 在途数 |
+| GET | `/api/state` | 当前轮摘要 + 全部轮次摘要 + 在途数（不含逐条明细） |
 | GET | `/api/rounds` | 轮次摘要列表（新→旧） |
-| GET | `/api/rounds/{id}` | 单轮完整明细 |
+| GET | `/api/rounds/{id}` | 单轮完整明细（首次查看时使用） |
+| GET | `/api/rounds/{id}/updates?since=N` | 增量同步：只返回 `revision > N` 的条目及轮次摘要 |
 | POST | `/api/rounds` | 封存当前轮（如有）并开启新一轮 |
 | POST | `/api/rounds/{id}/seal` | 封存指定轮次；若为当前轮则同时开新轮（`?open_new=false` 可关闭） |
 | POST | `/api/shadow-delay` | `{"delay_ms": 0..60000}` |
-| POST | `/api/search` | `{"query": "...", "round_id": "可选"}`，立即返回旧版结果 |
+| POST | `/api/search` | `{"query": "...", "round_id": "可选"}`，立即返回旧版结果与本条记录 |
 | GET | `/api/health` | 网关与两版搜索服务的连通性 |
 
-`POST /api/search` 响应示例：
+`POST /api/search` 响应示例（只含本次提交，不含整轮）：
 
 ```json
 {
   "round_id": "r1-79f905a9",
+  "round_version": 3,
   "seq": 1,
-  "legacy": { "doc_ids": ["DOC-002", "DOC-001"], "results": [], "error": null },
+  "query": "部署",
+  "request": {
+    "id": "r1-79f905a9-q3",
+    "seq": 1,
+    "revision": 3,
+    "status": "pending",
+    "legacy": { "ok": true, "doc_ids": ["DOC-002"], "results": [], "error": null },
+    "shadow": { "status": "pending", "candidate_doc_ids": null, "error": null },
+    "comparison": null
+  },
+  "legacy": { "doc_ids": ["DOC-002"], "results": [], "error": null },
   "shadow": { "status": "pending", "launched": true }
 }
 ```
 
+`GET /api/rounds/{id}/updates?since=2` 响应示例：
+
+```json
+{
+  "since": 2,
+  "version": 3,
+  "round": {
+    "id": "r1-79f905a9",
+    "version": 3,
+    "state": "open",
+    "request_count": 1,
+    "counts": { "matched": 1, "pending": 0 },
+    "can_switch": true,
+    "blockers": []
+  },
+  "changed": [
+    { "id": "r1-79f905a9-q3", "revision": 3, "status": "matched", "...": "完整条目" }
+  ]
+}
+```
+
+轮次不存在（如网关重启后）时，详情与增量接口均返回 `404`。
 向已封存轮次提交返回 `409`。
 
 ## 本地开发 / 测试
 
 ```bash
 pip install -r gateway/requirements.txt fastapi 'uvicorn[standard]' httpx pytest
-pytest tests -q
+pytest tests -q          # 网关端到端测试（含增量同步、版本守卫、重启 404 等）
+npm test                 # 页面增量合并/乱序守卫的纯逻辑检查（无需安装依赖，仅需 node）
 ```
 
 不依赖 Docker 直接跑（三个终端）：

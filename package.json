@@ -1,0 +1,9 @@
+{
+  "name": "shadow-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Client-side incremental-sync logic checks for the shadow gateway page (no runtime dependencies).",
+  "scripts": {
+    "test": "node tests/client_logic.test.js"
+  }
+}
